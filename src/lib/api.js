@@ -12,6 +12,7 @@ export const getFixtures = () => fplGet('fixtures');
 export const getEntry = (teamId) => fplGet(`entry/${teamId}`);
 export const getEntryPicks = (teamId, eventId) =>
   fplGet(`entry/${teamId}/event/${eventId}/picks`);
+export const getEntryTransfers = (teamId) => fplGet(`entry/${teamId}/transfers`);
 
 /**
  * Real sell prices + exact bank, via the authenticated my-team endpoint.

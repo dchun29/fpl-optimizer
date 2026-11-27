@@ -147,6 +147,29 @@ function num(v, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/**
+ * Effective team strength for one side ('attack' | 'defence') and venue
+ * ('home' | 'away'). Live FPL data (seen GW12, 2026/27) returns
+ * strength_attack_* / strength_defence_* as 0 for every team while
+ * strength_overall_* (1-5) is populated, so a non-positive value is treated
+ * as missing, never as a real rating. Fallback order:
+ *   1. this season's granular rating
+ *   2. last season's rating for the same team (by stable cross-season `code`)
+ *   3. this season's overall 1-5 rating, mapped onto the ~900-1300 scale
+ *      (covers promoted teams, which have no last-season row)
+ *   4. `fallback` (the league average)
+ */
+export function teamStrength(team, kind, venue, lastSeason, fallback = 1100) {
+  const pos = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+  const direct = pos(team?.[`strength_${kind}_${venue}`]);
+  if (direct != null) return direct;
+  const last = pos(lastSeason?.[`${kind}_${venue}`]);
+  if (last != null) return last;
+  const overall = pos(team?.[`strength_overall_${venue}`]);
+  if (overall != null) return overall <= 5 ? 800 + overall * 100 : overall;
+  return fallback;
+}
+
 /** Projects one player's points for a single fixture. */
 function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode = {}) {
   const pos = el.element_type;
@@ -154,25 +177,14 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   const ownTeam = teamsById[el.team];
   if (!oppTeam || !ownTeam) return { pts: 0, csProb: 0 };
 
-  // Non-positive is FPL's "not computed yet" sentinel, same as missing — fall
-  // through to last season's rating for the same team (by stable cross-season
-  // `code`), then the league-average fallback, rather than dividing by 0.
-  const s = (v) => (Number.isFinite(v) && v > 0 ? v : null);
+  const ownVenue = fixture.isHome ? 'home' : 'away';
+  const oppVenue = fixture.isHome ? 'away' : 'home';
   const oppLast = lastSeasonTeamStrengthByCode[oppTeam.code];
   const ownLast = lastSeasonTeamStrengthByCode[ownTeam.code];
 
-  const oppDefence =
-    s(fixture.isHome ? oppTeam.strength_defence_away : oppTeam.strength_defence_home) ??
-    s(fixture.isHome ? oppLast?.defence_away : oppLast?.defence_home) ??
-    leagueAvg.defence;
-  const oppAttack =
-    s(fixture.isHome ? oppTeam.strength_attack_away : oppTeam.strength_attack_home) ??
-    s(fixture.isHome ? oppLast?.attack_away : oppLast?.attack_home) ??
-    leagueAvg.attack;
-  const ownDefence =
-    s(fixture.isHome ? ownTeam.strength_defence_home : ownTeam.strength_defence_away) ??
-    s(fixture.isHome ? ownLast?.defence_home : ownLast?.defence_away) ??
-    leagueAvg.defence;
+  const oppDefence = teamStrength(oppTeam, 'defence', oppVenue, oppLast, leagueAvg.defence);
+  const oppAttack = teamStrength(oppTeam, 'attack', oppVenue, oppLast, leagueAvg.attack);
+  const ownDefence = teamStrength(ownTeam, 'defence', ownVenue, ownLast, leagueAvg.defence);
 
   const strengthAttackAdj = clamp(leagueAvg.defence / (oppDefence || leagueAvg.defence), 0.7, 1.4);
   const strengthCsDifficulty = clamp(

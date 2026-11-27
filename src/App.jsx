@@ -6,7 +6,7 @@ import BenchStrip from './components/BenchStrip.jsx';
 import TransferSuggestions from './components/TransferSuggestions.jsx';
 import ChipAdvisor from './components/ChipAdvisor.jsx';
 import SquadOverrides from './components/SquadOverrides.jsx';
-import { getBootstrap, getFixtures, getEntry, getEntryPicks, getMyTeam } from './lib/api.js';
+import { getBootstrap, getFixtures, getEntry, getEntryPicks, getEntryTransfers, getMyTeam } from './lib/api.js';
 import {
   buildProjectionContext,
   buildScoredSquad,
@@ -141,7 +141,41 @@ export default function App() {
       const activeOverrides = allOverrides.filter((o) => o.forEvent > currentEvent.id);
       if (activeOverrides.length !== allOverrides.length) saveOverrides(id, activeOverrides);
 
-      const effectivePicks = picksResp.picks.map((p) => ({ ...p }));
+      // The public picks endpoint only returns the last LOCKED gameweek's
+      // squad, so transfers already made for the upcoming gameweek are
+      // missing from it. With a live login, my-team already reflects them.
+      // Without one, replay this week's transfers from the public transfers
+      // endpoint on top of the locked squad. Manual overrides are applied
+      // after this; one that duplicates a replayed transfer is a no-op,
+      // because its outId is no longer in the squad.
+      const effectivePicks = (isLive ? myTeam.data.picks : picksResp.picks).map((p) => ({ ...p }));
+      let replayedTransfers = [];
+      let replayBankDelta = 0;
+      if (!isLive) {
+        try {
+          const all = await getEntryTransfers(id);
+          replayedTransfers = all
+            .filter((t) => t.event === nextEvent.id)
+            .sort((a, b) => new Date(a.time) - new Date(b.time));
+        } catch (e) {
+          console.warn('Transfer replay unavailable; using last locked squad:', e);
+        }
+        for (const t of replayedTransfers) {
+          const pick = effectivePicks.find((p) => p.element === t.element_out);
+          if (!pick) {
+            console.warn('Transfer replay: element_out not in squad', t);
+            continue;
+          }
+          pick.element = t.element_in;
+          pick.is_captain = false;
+          pick.is_vice_captain = false;
+          // element_out_cost is the actual sell price, element_in_cost the
+          // purchase price (tenths of £m).
+          replayBankDelta += t.element_out_cost - t.element_in_cost;
+          sellPriceById[t.element_in] = t.element_in_cost;
+        }
+      }
+
       for (const o of activeOverrides) {
         const idx = effectivePicks.findIndex((p) => p.element === o.outId);
         if (idx !== -1) {
@@ -150,7 +184,9 @@ export default function App() {
       }
 
       const manualBank = loadBankOverride(id);
-      const estimatedBank = isLive ? myTeam.data.transfers.bank : picksResp.entry_history?.bank ?? 0;
+      const estimatedBank = isLive
+        ? myTeam.data.transfers.bank
+        : (picksResp.entry_history?.bank ?? 0) + replayBankDelta;
       const bank = manualBank != null ? manualBank : estimatedBank;
 
       const liveFreeTransfers = isLive ? myTeam.data.transfers.limit : null;
@@ -186,6 +222,7 @@ export default function App() {
         bankIsManual: manualBank != null,
         isLive,
         overrides: activeOverrides,
+        replayedTransferCount: replayedTransfers.length,
         allElements: bootstrap.elements,
         teamsById: ctx.teamsById,
       });
@@ -320,6 +357,12 @@ export default function App() {
         <span className="section-note" style={{ color: data.isLive ? 'var(--turf-bright)' : 'var(--chalk-dim)' }}>
           {data.isLive ? '● Live prices from your account' : '○ Estimated prices'}
         </span>
+        {data.replayedTransferCount > 0 && (
+          <span className="section-note" style={{ color: 'var(--amber)' }}>
+            Includes {data.replayedTransferCount} transfer{data.replayedTransferCount > 1 ? 's' : ''} made for{' '}
+            {data.gwLabel}
+          </span>
+        )}
       </div>
 
       <div className="section">
