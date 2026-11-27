@@ -1,12 +1,12 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
 import Header from './components/Header.jsx';
 import TeamIdSetup from './components/TeamIdSetup.jsx';
 import PitchView from './components/PitchView.jsx';
 import BenchStrip from './components/BenchStrip.jsx';
-import TransferSuggestions from './components/TransferSuggestions.jsx';
+import TransferPlan from './components/TransferPlan.jsx';
 import ChipAdvisor from './components/ChipAdvisor.jsx';
 import SquadOverrides from './components/SquadOverrides.jsx';
-import { getBootstrap, getFixtures, getEntry, getEntryPicks, getEntryTransfers, getEventLive, getMyTeam } from './lib/api.js';
+import { getBootstrap, getFixtures, getEntry, getEntryHistory, getEntryPicks, getEntryTransfers, getEventLive, getMyTeam } from './lib/api.js';
 import { attachExpectedMinutes, recentFinishedEventIds } from './lib/expectedMinutes.js';
 import {
   buildProjectionContext,
@@ -14,8 +14,10 @@ import {
   selectBestXI,
   pickCaptains,
   findCaptaincyCeiling,
-  suggestTransfers,
+  buildMarket,
+  toPlannerSquad,
 } from './lib/optimizer.js';
+import { planTransfers, deriveFreeTransfers } from './lib/transferPlanner.js';
 import { scanFixtureAnomalies, buildChipAdvice } from './lib/chipAdvisor.js';
 import {
   deriveSeasons,
@@ -71,7 +73,8 @@ export default function App() {
   const [status, setStatus] = useState('idle'); // idle | loading | ready | error
   const [error, setError] = useState('');
   const [data, setData] = useState(null);
-  const [freeTransfers, setFreeTransfers] = useState(1);
+  // null = use the count derived from your transfer history.
+  const [manualFreeTransfers, setManualFreeTransfers] = useState(null);
 
   const load = useCallback(async (id) => {
     setStatus('loading');
@@ -107,7 +110,7 @@ export default function App() {
       // model (lib/expectedMinutes.js). Best-effort: on failure projections
       // fall back to season-average minutes, with a console warning.
       const liveEventIds = recentFinishedEventIds(events);
-      const [picksResp, lastSeasonTeamStrengthByCode, lastSeasonPlayerRatesByCode, gameLogsByElement, liveByEvent] =
+      const [picksResp, lastSeasonTeamStrengthByCode, lastSeasonPlayerRatesByCode, gameLogsByElement, liveByEvent, history] =
         await Promise.all([
           getEntryPicks(id, currentEvent.id),
           fetchLastSeasonTeamStrength(seasons.previous),
@@ -123,6 +126,10 @@ export default function App() {
                 })
             )
           ).then((pairs) => Object.fromEntries(pairs.filter(Boolean))),
+          getEntryHistory(id).catch((e) => {
+            console.warn('entry history unavailable; free transfers default to 1:', e);
+            return null;
+          }),
         ]);
       const withMinutes = attachExpectedMinutes(bootstrap.elements, fixtures, liveByEvent);
       if (!withMinutes) console.warn('Minutes model unavailable; projections use season-average minutes');
@@ -206,21 +213,27 @@ export default function App() {
         : (picksResp.entry_history?.bank ?? 0) + replayBankDelta;
       const bank = manualBank != null ? manualBank : estimatedBank;
 
+      // Free transfers for the planner. The live login knows exactly. Otherwise
+      // rebuild the count from the public history, minus any transfers you've
+      // logged as already made for this gameweek (the public API hides those).
       const liveFreeTransfers = isLive ? myTeam.data.transfers.limit : null;
-      const effectiveFreeTransfers = typeof liveFreeTransfers === 'number' ? liveFreeTransfers : freeTransfers;
+      const historyFreeTransfers = deriveFreeTransfers(history, nextEvent.id);
+      const pendingCount = activeOverrides.filter((o) => o.forEvent === nextEvent.id).length;
+      const derivedFreeTransfers =
+        typeof liveFreeTransfers === 'number'
+          ? liveFreeTransfers
+          : historyFreeTransfers != null
+            ? Math.max(0, historyFreeTransfers - pendingCount)
+            : null;
 
       const squad = buildScoredSquad(effectivePicks, elementsById, ctx, sellPriceById);
       const { starters, bench, formation } = selectBestXI(squad);
       const { captain, viceCaptain } = pickCaptains(starters);
       const captaincyCeiling = findCaptaincyCeiling(squad);
-      const transferSuggestions = suggestTransfers(squad, bootstrap.elements, ctx, bank, effectiveFreeTransfers);
+      const market = buildMarket(bootstrap.elements, ctx);
 
       const anomalies = scanFixtureAnomalies(ctx.fixturesByTeamEvent, nextEvent.id, HORIZON, ctx.teamsById);
       const chipAdvice = buildChipAdvice(squad, anomalies, captaincyCeiling, HORIZON);
-
-      if (typeof liveFreeTransfers === 'number') {
-        setFreeTransfers(liveFreeTransfers);
-      }
 
       setData({
         teamName: entry.name,
@@ -233,7 +246,10 @@ export default function App() {
         formation,
         captain,
         viceCaptain,
-        transferSuggestions,
+        market,
+        derivedFreeTransfers,
+        freeTransferSource: typeof liveFreeTransfers === 'number' ? 'account' : historyFreeTransfers != null ? 'history' : null,
+        pendingCount,
         chipAdvice,
         bank,
         bankIsManual: manualBank != null,
@@ -254,6 +270,26 @@ export default function App() {
   useEffect(() => {
     if (teamId) load(teamId);
   }, [teamId, load]);
+
+  const freeTransfers = manualFreeTransfers ?? data?.derivedFreeTransfers ?? 1;
+
+  // Re-plans when the free-transfer count changes, without refetching.
+  const plans = useMemo(() => {
+    if (!data) return null;
+    const args = {
+      squad: toPlannerSquad(data.fullSquad),
+      market: data.market,
+      bank: data.bank,
+      freeTransfers,
+      fromEvent: data.nextEventId,
+    };
+    const t0 = performance.now();
+    const best = planTransfers(args);
+    // The best plan that never takes a hit, shown when the main plan does.
+    const noHit = best.hits > 0 ? planTransfers({ ...args, options: { hitCost: Infinity } }) : null;
+    console.info(`transfer planner: ${Math.round(performance.now() - t0)} ms`);
+    return { best, noHit };
+  }, [data, freeTransfers]);
 
   const handleSubmitTeamId = (id) => {
     localStorage.setItem(STORAGE_KEY, id);
@@ -360,7 +396,13 @@ export default function App() {
       <div className="controls-row">
         <div className="ft-input">
           Free transfers
-          <select value={freeTransfers} onChange={(e) => setFreeTransfers(Number(e.target.value))}>
+          <select
+            value={manualFreeTransfers ?? 'auto'}
+            onChange={(e) => setManualFreeTransfers(e.target.value === 'auto' ? null : Number(e.target.value))}
+          >
+            <option value="auto">
+              Auto ({data.derivedFreeTransfers ?? '?'})
+            </option>
             {[0, 1, 2, 3, 4, 5].map((n) => (
               <option key={n} value={n}>
                 {n}
@@ -387,7 +429,19 @@ export default function App() {
           <h2 className="section-title">Transfer Suggestions</h2>
           <span className="section-note">next {HORIZON} GWs</span>
         </div>
-        <TransferSuggestions suggestions={data.transferSuggestions} />
+        <TransferPlan
+          plans={plans}
+          freeTransfers={freeTransfers}
+          freeTransferNote={
+            manualFreeTransfers != null
+              ? 'set by you'
+              : data.freeTransferSource === 'account'
+                ? 'from your account'
+                : data.freeTransferSource === 'history'
+                  ? `from your transfer history${data.pendingCount ? `, minus ${data.pendingCount} already made` : ''}`
+                  : 'history unavailable; assuming 1'
+          }
+        />
       </div>
 
       <div className="section">

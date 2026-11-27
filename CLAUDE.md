@@ -18,7 +18,7 @@ Weekly Fantasy Premier League tool. Enter a Team ID and it projects points for e
 - `src/lib/chipAdvisor.js`: double/blank detection and chip suggestions
 - `src/lib/externalData.js`: last-season team/player priors and current-season game logs from the vaastav/Fantasy-Premier-League GitHub mirror
 - `src/lib/formSignals.js`: display-only set-piece / form / outlier tags
-- `src/components/`: PitchView, BenchStrip, TransferSuggestions, ChipAdvisor, Header, TeamIdSetup, SquadOverrides (manual transfer log in localStorage), SignalTags
+- `src/components/`: PitchView, BenchStrip, TransferPlan, ChipAdvisor, Header, TeamIdSetup, SquadOverrides (manual transfer log in localStorage), SignalTags
 - `src/lib/minutesModel.js`: two-stage expected-minutes model (P(start), P(sub)), logistic on recent starts/minutes; coefficients in `minutesCoefficients.js` (generated, don't hand-edit). `src/lib/expectedMinutes.js` feeds it the last 6 finished `event/{gw}/live` responses in the app and sets `el.xMinsNext`, which `projectPlayer` prefers over season-average minutes.
 - `scripts/fetch-history.mjs`, `scripts/backtest.mjs`, `scripts/fit-minutes.mjs` (+ `scripts/lib/history.mjs`): backtest and minutes-model fitting (see below). Data goes to `data/history/` (gitignored).
 - `scripts/snapshot.mjs` + `.github/workflows/snapshot.yml`: every 3 h, saves availability flags, news, prices and `ep_next` to the `snapshots` branch (`gw<N>/latest.json` = last pre-deadline state, `daily/<date>.json`). `vercel.json` disables deploys for that branch.
@@ -35,6 +35,13 @@ Weekly Fantasy Premier League tool. Enter a Team ID and it projects points for e
 - **Zero-minute players used to project ~1.4 pts** (appearance points floored at 1, clean-sheet/conceded points not scaled by minutes). Before GW10, 220 players with 0 minutes averaged 1.39 projected vs 0.02 actual. Fixed by `minutesScaling`, now on by default (appearance points scale with avg minutes/45, clean sheet and conceded with avg minutes/75). Pass `opts.minutesScaling = false` to `projectPlayer` for the old behavior.
 - Sandbox/CI environments may block fantasy.premierleague.com. Test against the deployed `/api/fpl?path=bootstrap-static` from a browser instead.
 - Files checked out on Windows have CRLF line endings; scripted find/replace must normalise them.
+
+## Transfer planner (`src/lib/transferPlanner.js`)
+- Beam search over the next 3 GWs: each week roll, or make 1-3 moves; squads are then held for the rest of the 6-GW horizon. Moves are valued by the change in best-XI + captain points (bench counts a little), not by the players' raw totals.
+- Enforces budget (bought players resell at purchase price) and 3-per-club. FT: +1/GW, cap 5, -4 per extra; 0.5 pt friction per transfer; leftover FTs valued 2.0/1.6/1.3/1.1 for the 2nd-5th.
+- FT count comes from `entry/{id}/history` (`deriveFreeTransfers`; Wildcard/Free Hit weeks keep the bank, no +1, conservative), minus SquadOverrides logged for this GW. The dropdown overrides it.
+- The old `suggestTransfers` was removed: it ignored the XI, rolling and the club limit. The FT dropdown also had no effect before (stale closure in `load`).
+- Checked on team 9292125 for GW13: plan is to roll; the squad already holds the model's top picks. Runs in ~50 ms.
 
 ## Backtest findings (run 2026-11-27, GW6-11 of 2026/27)
 Method: for each target GW, player stats are rebuilt from `event/{gw}/live` for GW1..gw-1 only; today's team `strength_*` fields are stripped (last-season priors used instead); all ~670 players ranked, no minutes filter. Compared: model (app's `stableScore`), FPL-free baselines form4 (mean points over last 4 GWs) and ppg (points per appearance), both multiplied by fixture count. Metrics: Spearman vs actual points, actual points of the predicted best XI (app's own `selectBestXI`, captain not doubled), actual points of the captain. `ep_next` can't be backtested (no history) and is not used.
@@ -69,7 +76,7 @@ Defaults, GW6-11 mean:
 
 ## Not yet done (highest value first)
 See reports/ "FPL points model and transfers" (in the Drive folder) for the research behind this order.
-1. Multi-gameweek transfer solver (highs-js in a Web Worker) with free-transfer banking (values ~2/1.6/1.3/1.1 for the 2nd-5th FT), -4 hits, decay ~0.9, ported from sertalpbilal/FPL-Optimization-Tools (Apache-2.0).
+1. Backtest the transfer planner (replay a real squad through GW6-11 with planned transfers vs rolling). Its defaults (friction 0.5, decay 0.85, FT values) are untuned. If a beam search misses plans, swap in an exact MILP (highs-js in a Web Worker, after sertalpbilal/FPL-Optimization-Tools, Apache-2.0).
 2. First-half chip planner: first-half chips expire at the GW19 deadline (13:30 GMT, 2 Jan 2027).
 3. Once snapshots have accumulated, add availability flags and `ep_next` to the backtest; add fixture-congestion and rest-day features to the minutes model.
 4. Odds- or team-xG-based clean-sheet probability instead of the FDR blend; defensive-contribution count model by opponent.

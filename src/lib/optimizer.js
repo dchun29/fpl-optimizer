@@ -186,132 +186,45 @@ export function findCaptaincyCeiling(squad) {
   return best;
 }
 
-function toCandidate(el, ctx, teamsById) {
-  const projection = scoreElement(el, ctx);
-  return {
-    id: el.id,
-    webName: el.web_name,
-    teamShort: teamsById[el.team]?.short_name ?? '',
-    nowCost: el.now_cost,
-    ...projection,
-    ...attachFormSignals(el, ctx),
-  };
-}
-
 /**
- * Exhaustively checks every affordable same-position replacement for every
- * squad player (single transfers), then checks paired transfers among the
- * squad's weakest players against the best independent replacements for
- * each — so both one- and two-transfer plans are genuinely searched, not
- * just "swap the worst player."
+ * Every player in the game in the shape lib/transferPlanner.js expects:
+ * per-gameweek projected points over the horizon, buy price, club. `ref`
+ * keeps the full projection for display (flags, signal tags).
  */
-export function suggestTransfers(squad, allElements, ctx, bankTenths, freeTransfers = 1) {
-  const squadIds = new Set(squad.map((p) => p.element));
-  const byPosition = { 1: [], 2: [], 3: [], 4: [] };
-  for (const el of allElements) {
-    if (squadIds.has(el.id)) continue;
-    byPosition[el.element_type].push(el);
-  }
-
-  // Best single-transfer option for every squad player (using multi-week horizon score).
-  const singleOptions = squad.map((out) => {
-    const budget = out.sellPrice + bankTenths;
-    const pool = byPosition[out.elementType].filter((p) => p.now_cost <= budget);
-    let best = null;
-    for (const p of pool) {
-      const cand = toCandidate(p, ctx, ctx.teamsById);
-      if (!best || cand.horizonScore > best.horizonScore) best = cand;
-    }
-    return { out, best, gain: best ? best.horizonScore - out.horizonScore : -Infinity };
+export function buildMarket(allElements, ctx) {
+  return allElements.map((el) => {
+    const projection = scoreElement(el, ctx);
+    const ref = {
+      id: el.id,
+      webName: el.web_name,
+      teamShort: ctx.teamsById[el.team]?.short_name ?? '',
+      nowCost: el.now_cost,
+      ...projection,
+      ...attachFormSignals(el, ctx),
+    };
+    return {
+      id: el.id,
+      name: el.web_name,
+      pos: el.element_type,
+      team: el.team,
+      cost: el.now_cost,
+      sell: el.now_cost,
+      pts: projection.perEvent.map((e) => e.pts),
+      ref,
+    };
   });
-
-  singleOptions.sort((a, b) => b.gain - a.gain);
-  const bestSingle = singleOptions[0];
-
-  // Paired transfers: among the 8 weakest/most-flagged squad players, try every
-  // pair, each leg using its own best independent replacement, checked jointly
-  // against combined budget.
-  const weakPool = [...squad]
-    .sort((a, b) => {
-      if (a.hasFlag !== b.hasFlag) return a.hasFlag ? -1 : 1;
-      return a.horizonScore - b.horizonScore;
-    })
-    .slice(0, 8);
-
-  let bestPair = null;
-  for (let i = 0; i < weakPool.length; i++) {
-    for (let j = i + 1; j < weakPool.length; j++) {
-      const outA = weakPool[i];
-      const outB = weakPool[j];
-      const singleA = singleOptions.find((s) => s.out.element === outA.element);
-      const singleB = singleOptions.find((s) => s.out.element === outB.element);
-      if (!singleA?.best || !singleB?.best) continue;
-      if (singleA.best.id === singleB.best.id) continue; // can't buy the same player twice
-
-      const totalBudget = outA.sellPrice + outB.sellPrice + bankTenths;
-      const totalCost = singleA.best.nowCost + singleB.best.nowCost;
-      if (totalCost > totalBudget) continue;
-
-      const gain = singleA.gain + singleB.gain;
-      if (!bestPair || gain > bestPair.gain) {
-        bestPair = { legs: [singleA, singleB], gain };
-      }
-    }
-  }
-
-  // Triple transfers: same idea as pairs, extended to every 3-of-8 combination
-  // from the weak pool (56 combos — cheap to check exhaustively). Worth
-  // surfacing separately from the pair search because the extra -4 hit means
-  // a triple only clears the bar when it's genuinely a bigger overhaul, not
-  // just "the pair plus one more."
-  let bestTriple = null;
-  for (let i = 0; i < weakPool.length; i++) {
-    for (let j = i + 1; j < weakPool.length; j++) {
-      for (let k = j + 1; k < weakPool.length; k++) {
-        const legs = [weakPool[i], weakPool[j], weakPool[k]].map((out) =>
-          singleOptions.find((s) => s.out.element === out.element)
-        );
-        if (legs.some((l) => !l?.best)) continue;
-        const inIds = new Set(legs.map((l) => l.best.id));
-        if (inIds.size < 3) continue; // can't buy the same player twice
-
-        const totalBudget = legs.reduce((s, l) => s + l.out.sellPrice, 0) + bankTenths;
-        const totalCost = legs.reduce((s, l) => s + l.best.nowCost, 0);
-        if (totalCost > totalBudget) continue;
-
-        const gain = legs.reduce((s, l) => s + l.gain, 0);
-        if (!bestTriple || gain > bestTriple.gain) {
-          bestTriple = { legs, gain };
-        }
-      }
-    }
-  }
-
-  const suggestions = [];
-  const GAIN_THRESHOLD = 1.5; // in horizon-weighted points, ~ next-gameweek-equivalent
-
-  if (bestSingle?.best && bestSingle.gain > GAIN_THRESHOLD) {
-    suggestions.push(buildSuggestionCard([bestSingle], freeTransfers));
-  }
-  if (bestPair && bestPair.gain > GAIN_THRESHOLD * 1.6) {
-    suggestions.push(buildSuggestionCard(bestPair.legs, freeTransfers));
-  }
-  if (bestTriple && bestTriple.gain > GAIN_THRESHOLD * 2.2) {
-    suggestions.push(buildSuggestionCard(bestTriple.legs, freeTransfers));
-  }
-
-  return suggestions.sort((a, b) => b.gain - a.gain);
 }
 
-function buildSuggestionCard(legs, freeTransfers) {
-  const gain = legs.reduce((s, l) => s + l.gain, 0);
-  const transferCount = legs.length;
-  const hitCost = Math.max(0, transferCount - freeTransfers) * 4;
-  return {
-    legs: legs.map((l) => ({ out: l.out, in: l.best, gain: Math.round(l.gain * 100) / 100 })),
-    transferCount,
-    gain: Math.round(gain * 100) / 100,
-    hitCost,
-    netGain: Math.round((gain - hitCost) * 100) / 100,
-  };
+/** The scored squad (from buildScoredSquad) in planner shape, selling at sell price. */
+export function toPlannerSquad(squad) {
+  return squad.map((p) => ({
+    id: p.element,
+    name: p.webName,
+    pos: p.elementType,
+    team: p.teamId,
+    cost: p.nowCost,
+    sell: p.sellPrice,
+    pts: p.perEvent.map((e) => e.pts),
+    ref: p,
+  }));
 }
