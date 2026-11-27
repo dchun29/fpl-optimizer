@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "test": "node --test tests/",
     "backtest": "node scripts/backtest.mjs",
-    "fetch-history": "node scripts/fetch-history.mjs"
+    "fetch-history": "node scripts/fetch-history.mjs",
+    "fit-minutes": "node scripts/fit-minutes.mjs",
+    "snapshot": "node scripts/snapshot.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

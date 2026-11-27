@@ -6,7 +6,8 @@ import BenchStrip from './components/BenchStrip.jsx';
 import TransferSuggestions from './components/TransferSuggestions.jsx';
 import ChipAdvisor from './components/ChipAdvisor.jsx';
 import SquadOverrides from './components/SquadOverrides.jsx';
-import { getBootstrap, getFixtures, getEntry, getEntryPicks, getEntryTransfers, getMyTeam } from './lib/api.js';
+import { getBootstrap, getFixtures, getEntry, getEntryPicks, getEntryTransfers, getEventLive, getMyTeam } from './lib/api.js';
+import { attachExpectedMinutes, recentFinishedEventIds } from './lib/expectedMinutes.js';
 import {
   buildProjectionContext,
   buildScoredSquad,
@@ -102,13 +103,29 @@ export default function App() {
       // secretly one big outlier game — see lib/formSignals.js. Same
       // best-effort contract as the other two fetches.
       const seasons = deriveSeasons(bootstrap);
-      const [picksResp, lastSeasonTeamStrengthByCode, lastSeasonPlayerRatesByCode, gameLogsByElement] =
+      // The last few finished gameweeks' live data feeds the expected-minutes
+      // model (lib/expectedMinutes.js). Best-effort: on failure projections
+      // fall back to season-average minutes, with a console warning.
+      const liveEventIds = recentFinishedEventIds(events);
+      const [picksResp, lastSeasonTeamStrengthByCode, lastSeasonPlayerRatesByCode, gameLogsByElement, liveByEvent] =
         await Promise.all([
           getEntryPicks(id, currentEvent.id),
           fetchLastSeasonTeamStrength(seasons.previous),
           fetchLastSeasonPlayerRates(seasons.previous),
           fetchCurrentSeasonGameLogs(seasons.current),
+          Promise.all(
+            liveEventIds.map((gw) =>
+              getEventLive(gw)
+                .then((d) => [gw, d])
+                .catch((e) => {
+                  console.warn(`event/${gw}/live unavailable for the minutes model:`, e);
+                  return null;
+                })
+            )
+          ).then((pairs) => Object.fromEntries(pairs.filter(Boolean))),
         ]);
+      const withMinutes = attachExpectedMinutes(bootstrap.elements, fixtures, liveByEvent);
+      if (!withMinutes) console.warn('Minutes model unavailable; projections use season-average minutes');
       const elementsById = Object.fromEntries(bootstrap.elements.map((e) => [e.id, e]));
 
       const ctx = buildProjectionContext(

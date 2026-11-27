@@ -6,7 +6,7 @@ Weekly Fantasy Premier League tool. Enter a Team ID and it projects points for e
 
 ## Stack
 - Vite + React 18 frontend (`src/`), no TypeScript
-- Tests: Node's built-in `node:test`, no dependencies (`tests/`)
+- Tests: Node's built-in `node:test`, no dependencies (`tests/`: teamStrength, minutes model)
 - Vercel serverless functions in `api/`:
   - `api/fpl.js` proxies the public FPL API (it sends no CORS headers, so the browser can't call it directly)
   - `api/my-team.js` optional; logs in with `FPL_EMAIL` / `FPL_PASSWORD` env vars to get exact sell prices, bank and free transfers. Falls back to estimates if unset. Comments in App.jsx say this login is currently broken.
@@ -19,11 +19,14 @@ Weekly Fantasy Premier League tool. Enter a Team ID and it projects points for e
 - `src/lib/externalData.js`: last-season team/player priors and current-season game logs from the vaastav/Fantasy-Premier-League GitHub mirror
 - `src/lib/formSignals.js`: display-only set-piece / form / outlier tags
 - `src/components/`: PitchView, BenchStrip, TransferSuggestions, ChipAdvisor, Header, TeamIdSetup, SquadOverrides (manual transfer log in localStorage), SignalTags
-- `scripts/fetch-history.mjs`, `scripts/backtest.mjs`: backtest (see below). Data goes to `data/history/` (gitignored).
+- `src/lib/minutesModel.js`: two-stage expected-minutes model (P(start), P(sub)), logistic on recent starts/minutes; coefficients in `minutesCoefficients.js` (generated, don't hand-edit). `src/lib/expectedMinutes.js` feeds it the last 6 finished `event/{gw}/live` responses in the app and sets `el.xMinsNext`, which `projectPlayer` prefers over season-average minutes.
+- `scripts/fetch-history.mjs`, `scripts/backtest.mjs`, `scripts/fit-minutes.mjs` (+ `scripts/lib/history.mjs`): backtest and minutes-model fitting (see below). Data goes to `data/history/` (gitignored).
+- `scripts/snapshot.mjs` + `.github/workflows/snapshot.yml`: every 3 h, saves availability flags, news, prices and `ep_next` to the `snapshots` branch (`gw<N>/latest.json` = last pre-deadline state, `daily/<date>.json`). `vercel.json` disables deploys for that branch.
 
 ## Commands
 - `npm install`, `npm run dev`, `npm run build`, `npm test`
 - `npm run fetch-history` then `npm run backtest` (add `-- --strict-fdr` to neutralise FDR)
+- `npm run fit-minutes` refits the minutes model on GW2..11 and rewrites `minutesCoefficients.js` (pass a GW number to change the range; `--no-write` to only evaluate). Refit every few gameweeks after `fetch-history`.
 
 ## Known issues and gotchas
 - Live FPL data (seen GW12, 2026/27) returns `strength_attack_*` and `strength_defence_*` as 0 for every team; only `strength_overall_*` (1-5) is populated. `teamStrength()` treats 0 as missing and falls back: this season -> last season (by team `code`) -> overall 1-5 mapped to 800+100*n -> league average, warning once per team when it reaches overall or league average. Do not remove that. Covered by `tests/teamStrength.test.js`.
@@ -50,11 +53,26 @@ Defaults, GW6-11 mean:
 - Held-out GW10-11, tuned: model Spearman 0.683 vs form4 0.701 vs ppg 0.652. XI 46.0 vs form4 52.5. Captain 2.0 vs 4.5 (model captained Haaland every week; he scored 2 and 2). **Still behind form4 on held-out data.** Strict-FDR run gives the same picture (0.685 / 52.0 / 5.0).
 - Caveats: 2 test gameweeks is a tiny sample; historical injury flags aren't available, so every player is treated as fit. That hurts the model (which relies on flags) more than form4 (which sees injuries as recent zeros). Fixture difficulty is today's published FDR, possibly revised mid-season (hence `--strict-fdr`).
 - **With `minutesScaling` on by default** (re-run same day): GW6-11 mean Spearman 0.672 vs form4 0.678 vs ppg 0.637; best-XI and captain points unchanged (45.8 / 5.5), since the fix only moves fringe players. Model beats form4 on Spearman in GW7-8, loses in GW6 and 9-11. Held-out GW10-11: 0.682 vs form4 0.701. For the GW12 squad of team 9292125 it changed no lineup or captain decision.
-- Don't call the model "optimal". On this evidence a plain 4-GW form ranking is at least as good.
+- **Minutes model added** (same day). Walk-forward (fit on GW2..t-1, predict t, all players): P(start) Brier 0.089 vs 0.107 "started last GW" vs 0.111 season start rate; expected-minutes RMSE 23.0 vs 25.4 season average (the old input) vs 24.7 last-3 average. Better every gameweek 6-11.
+- Wiring it in exposed tiny-sample per-90s (a 3-minute cameo with xG/90 12.9 became captain). Fixed by shrinking players with no last-season row toward positional per-90 priors (`POSITION_PRIOR_RATES`, measured on GW1-5 only).
+- Result, defaults, GW6-11 mean:
+
+| method | Spearman | XI pts | captain pts |
+|---|---|---|---|
+| model (minutes model + positional prior) | **0.681** | **48.2** | **5.5** |
+| model, season-average minutes | 0.672 | 45.2 | 5.5 |
+| form4 | 0.678 | 43.7 | 3.7 |
+| ppg | 0.637 | 40.0 | 1.5 |
+
+  Held-out GW10-11: Spearman 0.702 vs form4 0.701 (a tie), XI 55.0 vs 52.5, captain 2.0 vs 4.5 (Haaland blanked twice). The model now edges form on every summary metric over GW6-11 except held-out captaincy, but margins are within noise for 6 gameweeks. Before the positional prior, Spearman was higher (0.690) but captaincy broke (2.3); captain/XI quality was preferred. The tuning grid's "best" (priorMinutesWeight 0) re-breaks captaincy; keep defaults. In the app, the minutes model's season start rate only sees the 6 fetched gameweeks (training used the full season).
+- Don't call the model "optimal". It is now level with or slightly ahead of a 4-GW form ranking, not clearly better.
 
 ## Not yet done (highest value first)
-1. Try blending the model with form4, and a recent-minutes rotation signal; the model has no notion of recent rotation.
-2. Record availability flags each gameweek (snapshot bootstrap before each deadline) so future backtests can include injuries.
-3. Remove or clearly label the transfer replay in App.jsx (no-op, see above).
-4. Unit tests for the rest of `projections.js` and `optimizer.js` using a saved bootstrap-static snapshot.
-5. Optional: scheduled GitHub Actions job to alert on injuries or the deadline.
+See reports/ "FPL points model and transfers" (in the Drive folder) for the research behind this order.
+1. Multi-gameweek transfer solver (highs-js in a Web Worker) with free-transfer banking (values ~2/1.6/1.3/1.1 for the 2nd-5th FT), -4 hits, decay ~0.9, ported from sertalpbilal/FPL-Optimization-Tools (Apache-2.0).
+2. First-half chip planner: first-half chips expire at the GW19 deadline (13:30 GMT, 2 Jan 2027).
+3. Once snapshots have accumulated, add availability flags and `ep_next` to the backtest; add fixture-congestion and rest-day features to the minutes model.
+4. Odds- or team-xG-based clean-sheet probability instead of the FDR blend; defensive-contribution count model by opponent.
+5. Remove or clearly label the transfer replay in App.jsx (no-op, see above).
+6. Unit tests for the rest of `projections.js` and `optimizer.js` using a saved bootstrap-static snapshot.
+7. Optional: scheduled GitHub Actions job to alert on injuries or the deadline.

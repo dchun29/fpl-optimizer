@@ -1,0 +1,51 @@
+name: FPL snapshot
+
+# Every 3 hours: save availability flags, news and prices to the
+# `snapshots` branch (never main, so it doesn't trigger a Vercel production
+# deploy). See scripts/snapshot.mjs.
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fpl-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Take snapshot
+        run: node scripts/snapshot.mjs "$RUNNER_TEMP/out"
+      - name: Commit to snapshots branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin snapshots >/dev/null; then
+            git fetch origin snapshots
+            git worktree add -B snapshots "$RUNNER_TEMP/snap" origin/snapshots
+          else
+            git worktree add --detach "$RUNNER_TEMP/snap"
+            cd "$RUNNER_TEMP/snap"
+            git checkout --orphan snapshots
+            git rm -rfq .
+            cd -
+          fi
+          cp -r "$RUNNER_TEMP/out/." "$RUNNER_TEMP/snap/"
+          cd "$RUNNER_TEMP/snap"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes"
+            exit 0
+          fi
+          git commit -q -m "Snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push origin snapshots

@@ -3,7 +3,9 @@
 // src/lib/optimizer.js) against two baselines over GW6-11, using only data
 // from gameweeks strictly before each target gameweek.
 //
-//   model     : the app's lineup ranking, stableScore = 0.7*score + 0.3*horizon avg
+//   model     : the app's lineup ranking, stableScore = 0.7*score + 0.3*horizon avg,
+//               with expected minutes from lib/minutesModel.js (fitted walk-forward)
+//   old-mins  : same, but minutes from the season average (pre-minutes-model)
 //   model-1wk : the model's single-gameweek `score` only
 //   form4     : mean points over the previous 4 gameweeks (missed weeks count as 0)
 //   ppg       : season points per appearance so far
@@ -36,6 +38,8 @@ import {
   horizonWeightSum,
 } from '../src/lib/projections.js';
 import { selectBestXI, pickCaptains } from '../src/lib/optimizer.js';
+import { fitMinutesModel, predictMinutes } from '../src/lib/minutesModel.js';
+import { teamFixtureCounts, historyRows } from './lib/history.mjs';
 
 const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'history');
 const STRICT_FDR = process.argv.includes('--strict-fdr');
@@ -159,6 +163,28 @@ function spearman(a, b) {
 
 /** Runs one target gameweek; returns per-player predictions for every method. */
 const gwCache = {};
+const fxCount = teamFixtureCounts(allFixtures);
+
+/**
+ * Minutes model fitted walk-forward: only on target gameweeks 2..gw-1, so
+ * the prediction for gw never sees gw's own minutes.
+ */
+function minutesModelBefore(gw) {
+  const samples = [];
+  for (let t = 2; t < gw; t++) {
+    for (const el of bootstrap.elements) {
+      const fx = fxCount[el.team]?.[t] ?? 0;
+      if (!fx) continue;
+      const s = live[t][el.id];
+      samples.push({
+        history: historyRows(el.id, el.team, live, fxCount, t),
+        target: { fixtures: fx, minutes: s?.minutes ?? 0, starts: s?.starts ?? 0 },
+      });
+    }
+  }
+  return fitMinutesModel(samples);
+}
+
 function prepareGw(gw) {
   if (gwCache[gw]) return gwCache[gw];
   const fixtures = fixturesBefore(gw);
@@ -166,8 +192,10 @@ function prepareGw(gw) {
     fixturesByTeamEvent: buildFixturesByTeamEvent(fixtures),
     gamesPlayedByTeam: buildGamesPlayedByTeam(fixtures),
   };
+  const minutesCoef = minutesModelBefore(gw);
   const players = bootstrap.elements.map((base) => {
     const el = elementBefore(base, gw);
+    el.xMinsNext = predictMinutes(historyRows(base.id, base.team, live, fxCount, gw), minutesCoef).xMins;
     const nFix = ctx.fixturesByTeamEvent[el.team]?.[gw]?.length ?? 0;
     return {
       el,
@@ -180,13 +208,13 @@ function prepareGw(gw) {
   return (gwCache[gw] = { ctx, players });
 }
 
-function modelScores(gw, priorMinutesWeight, stability, minutesScaling = DEFAULT_MS) {
+function modelScores(gw, priorMinutesWeight, stability, minutesScaling = DEFAULT_MS, useMinutesModel = true) {
   const { ctx, players } = prepareGw(gw);
   const wsum = horizonWeightSum(HORIZON);
   return players.map((p) => {
     const proj = projectPlayer(
       p.el, ctx.fixturesByTeamEvent, gw, ctx.gamesPlayedByTeam, teamsById, leagueAvg,
-      HORIZON, lastSeasonTeams, lastSeasonPlayers, { priorMinutesWeight, minutesScaling }
+      HORIZON, lastSeasonTeams, lastSeasonPlayers, { priorMinutesWeight, minutesScaling, useMinutesModel }
     );
     return {
       oneWeek: proj.score,
@@ -218,9 +246,11 @@ function evaluate(gw, preds) {
 function runMethods(gw, prior, stability, ms) {
   const { players } = prepareGw(gw);
   const m = modelScores(gw, prior, stability, ms);
+  const old = modelScores(gw, prior, stability, ms, false);
   return {
     model: evaluate(gw, m.map((x) => x.stable)),
     'model-1wk': evaluate(gw, m.map((x) => x.oneWeek)),
+    'old-mins': evaluate(gw, old.map((x) => x.stable)),
     form4: evaluate(gw, players.map((p) => p.form4)),
     ppg: evaluate(gw, players.map((p) => p.ppg)),
     oracle: evaluate(gw, players.map((p) => p.actual)),
@@ -228,7 +258,7 @@ function runMethods(gw, prior, stability, ms) {
 }
 
 const fmt = (v, d = 3) => (typeof v === 'number' ? v.toFixed(d) : String(v));
-const METHODS = ['model', 'model-1wk', 'form4', 'ppg', 'oracle'];
+const METHODS = ['model', 'model-1wk', 'old-mins', 'form4', 'ppg', 'oracle'];
 
 function report(title, gws, prior, stability, ms = DEFAULT_MS) {
   console.log(`\n=== ${title} (priorMinutesWeight=${prior}, stability=${stability}, minutesScaling=${ms}) ===`);
@@ -256,12 +286,11 @@ const promoted = teams.filter((t) => !lastSeasonTeams[t.code]).map((t) => t.shor
 if (promoted.length) console.warn(`WARN: no last-season rating for ${promoted.join(', ')}; teamStrength falls back to league average`);
 
 report('Defaults, all GWs', [...TUNE_GWS, ...TEST_GWS], DEFAULT_PRIOR, DEFAULT_STABILITY);
-report('Old behavior (minutesScaling off), all GWs', [...TUNE_GWS, ...TEST_GWS], DEFAULT_PRIOR, DEFAULT_STABILITY, false);
 
 // Tune on GW6-9 by mean Spearman of the app's ranking.
 let best = null;
 console.log('\n=== Tuning grid on GW6-9 (mean spearman / mean XI pts) ===');
-for (const ms of [false, true]) {
+for (const ms of [true]) {
   for (const prior of [0, 150, 300, 600, 1200, 2400]) {
     for (const stability of [0, 0.3, 0.6, 1]) {
       let rho = 0, xi = 0;

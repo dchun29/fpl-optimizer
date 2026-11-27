@@ -277,6 +277,16 @@ function clamp(v, min, max) {
 // player's real level before there's enough of a track record to trust.
 const PRIOR_MINUTES_WEIGHT = 300;
 
+// Minutes-weighted per-90 averages by position (1 GK, 2 DEF, 3 MID, 4 FWD),
+// measured on 2026/27 GW1-5 so the GW6-11 backtest never sees its own weeks.
+// Used as the shrinkage prior for players with no last-season data.
+const POSITION_PRIOR_RATES = {
+  1: { xG90: 0, xA90: 0.003, dc90: 0 },
+  2: { xG90: 0.066, xA90: 0.06, dc90: 7.63 },
+  3: { xG90: 0.168, xA90: 0.13, dc90: 8.14 },
+  4: { xG90: 0.453, xA90: 0.062, dc90: 4.27 },
+};
+
 /** Blends a current-season per-90 rate toward a prior, weighted down as current-season minutes accumulate. */
 function shrink(currentRate, currentMinutes, priorRate, priorWeight = PRIOR_MINUTES_WEIGHT) {
   if (priorRate == null) return currentRate;
@@ -311,13 +321,23 @@ export function projectPlayer(
   // number — mid-gameweek, some teams have already played their fixture and
   // some haven't (see buildGamesPlayedByTeam).
   const gamesPlayed = gamesPlayedByTeam[el.team] || 0;
-  const avgMinsPerGame = gamesPlayed > 0 ? minutesTotal / gamesPlayed : (availability || 0) * 75;
+  // Expected minutes per fixture. Prefer the recent-form minutes model
+  // (lib/minutesModel.js, attached by the caller as el.xMinsNext) over the
+  // season-long average: a player dropped three weeks ago is not a 75-minute
+  // starter. Backtest: 23.0 vs 25.4 minutes RMSE (scripts/fit-minutes.mjs).
+  const seasonAvgMins = gamesPlayed > 0 ? minutesTotal / gamesPlayed : (availability || 0) * 75;
+  const avgMinsPerGame =
+    opts.useMinutesModel !== false && Number.isFinite(el.xMinsNext) ? el.xMinsNext : seasonAvgMins;
 
   // Shrink this season's own (possibly tiny-sample) xG/xA/defensive-
   // contribution per-90 toward last season's rate for the same player (by
   // stable cross-season `code`), so early-season projections aren't
   // whipsawed by one big or blank game.
-  const priorRates = lastSeasonPlayerRatesByCode[el.code];
+  // Players with no last-season row (new to the league) shrink toward a
+  // positional average instead, so a 3-minute cameo with one big chance
+  // (xG/90 of 12.9) doesn't project as the best player in the game.
+  const priorRates =
+    lastSeasonPlayerRatesByCode[el.code] ?? (opts.positionPrior !== false ? POSITION_PRIOR_RATES[el.element_type] : undefined);
   const priorWeight = opts.priorMinutesWeight ?? PRIOR_MINUTES_WEIGHT;
   const shrunkXG90 = shrink(num(el.expected_goals_per_90), minutesTotal, priorRates?.xG90, priorWeight);
   const shrunkXA90 = shrink(num(el.expected_assists_per_90), minutesTotal, priorRates?.xA90, priorWeight);
