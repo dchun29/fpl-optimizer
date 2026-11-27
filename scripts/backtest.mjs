@@ -42,6 +42,7 @@ const STRICT_FDR = process.argv.includes('--strict-fdr');
 const HORIZON = 6;
 const DEFAULT_STABILITY = 0.3; // optimizer.js LINEUP_STABILITY_WEIGHT
 const DEFAULT_PRIOR = 300; // projections.js PRIOR_MINUTES_WEIGHT
+const DEFAULT_MS = true; // projections.js minutesScaling default
 const TUNE_GWS = [6, 7, 8, 9];
 const TEST_GWS = [10, 11];
 
@@ -179,7 +180,7 @@ function prepareGw(gw) {
   return (gwCache[gw] = { ctx, players });
 }
 
-function modelScores(gw, priorMinutesWeight, stability, minutesScaling = false) {
+function modelScores(gw, priorMinutesWeight, stability, minutesScaling = DEFAULT_MS) {
   const { ctx, players } = prepareGw(gw);
   const wsum = horizonWeightSum(HORIZON);
   return players.map((p) => {
@@ -229,7 +230,7 @@ function runMethods(gw, prior, stability, ms) {
 const fmt = (v, d = 3) => (typeof v === 'number' ? v.toFixed(d) : String(v));
 const METHODS = ['model', 'model-1wk', 'form4', 'ppg', 'oracle'];
 
-function report(title, gws, prior, stability, ms = false) {
+function report(title, gws, prior, stability, ms = DEFAULT_MS) {
   console.log(`\n=== ${title} (priorMinutesWeight=${prior}, stability=${stability}, minutesScaling=${ms}) ===`);
   console.log('GW  method      spearman  XI pts  captain');
   const totals = Object.fromEntries(METHODS.map((k) => [k, { rho: 0, xi: 0, cap: 0 }]));
@@ -255,6 +256,7 @@ const promoted = teams.filter((t) => !lastSeasonTeams[t.code]).map((t) => t.shor
 if (promoted.length) console.warn(`WARN: no last-season rating for ${promoted.join(', ')}; teamStrength falls back to league average`);
 
 report('Defaults, all GWs', [...TUNE_GWS, ...TEST_GWS], DEFAULT_PRIOR, DEFAULT_STABILITY);
+report('Old behavior (minutesScaling off), all GWs', [...TUNE_GWS, ...TEST_GWS], DEFAULT_PRIOR, DEFAULT_STABILITY, false);
 
 // Tune on GW6-9 by mean Spearman of the app's ranking.
 let best = null;

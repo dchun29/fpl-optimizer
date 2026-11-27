@@ -226,11 +226,12 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   const attackPts = xGExp * GOAL_PTS[pos] + xAExp * ASSIST_PTS;
 
   const startFactor = clamp(avgMinsPerGame / 75, 0, 1);
-  // opts.minutesScaling (experimental, backtest only for now): scale
-  // appearance and clean-sheet/conceded points by how much the player
-  // actually plays. Without it, a player with 0 minutes all season still
-  // projects ~1.4 pts (1 appearance point plus an unscaled clean sheet).
-  const ms = !!opts.minutesScaling;
+  // Scale appearance and clean-sheet/conceded points by how much the player
+  // actually plays. Without this, a player with 0 minutes all season still
+  // projected ~1.4 pts (1 appearance point plus an unscaled clean sheet);
+  // the backtest (scripts/backtest.mjs) showed that badly hurt rankings.
+  // Pass opts.minutesScaling = false to get the old behavior.
+  const ms = opts.minutesScaling !== false;
   const appearFactor = ms ? clamp(avgMinsPerGame / 45, 0, 1) : 1;
   const csFactor = ms ? startFactor : 1;
 
