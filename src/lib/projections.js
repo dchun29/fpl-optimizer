@@ -166,12 +166,28 @@ export function teamStrength(team, kind, venue, lastSeason, fallback = 1100) {
   const last = pos(lastSeason?.[`${kind}_${venue}`]);
   if (last != null) return last;
   const overall = pos(team?.[`strength_overall_${venue}`]);
-  if (overall != null) return overall <= 5 ? 800 + overall * 100 : overall;
+  if (overall != null) {
+    warnStrengthFallback(team, kind, venue, 'overall rating');
+    return overall <= 5 ? 800 + overall * 100 : overall;
+  }
+  warnStrengthFallback(team, kind, venue, 'league average');
   return fallback;
 }
 
+// One warning per team/side/venue/level, so a bad feed is visible in the
+// console without flooding it (projectFixture runs thousands of times).
+const warnedStrength = new Set();
+function warnStrengthFallback(team, kind, venue, level) {
+  const key = `${team?.id}:${kind}:${venue}:${level}`;
+  if (warnedStrength.has(key)) return;
+  warnedStrength.add(key);
+  console.warn(
+    `teamStrength: ${team?.short_name ?? team?.id ?? 'unknown team'} ${kind}_${venue} missing this season and last; using ${level}`
+  );
+}
+
 /** Projects one player's points for a single fixture. */
-function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode = {}) {
+function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode = {}, opts = {}) {
   const pos = el.element_type;
   const oppTeam = teamsById[fixture.oppId];
   const ownTeam = teamsById[el.team];
@@ -209,11 +225,19 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   const xAExp = xA90 * minsFactor * attackAdj;
   const attackPts = xGExp * GOAL_PTS[pos] + xAExp * ASSIST_PTS;
 
-  const csComponent = csProb * CS_PTS[pos];
-  const concededPenalty = pos === 1 || pos === 2 ? -(expConceded / 2) : 0;
-
   const startFactor = clamp(avgMinsPerGame / 75, 0, 1);
-  const appearancePts = startFactor >= 0.8 ? 2 : 1 + startFactor;
+  // opts.minutesScaling (experimental, backtest only for now): scale
+  // appearance and clean-sheet/conceded points by how much the player
+  // actually plays. Without it, a player with 0 minutes all season still
+  // projects ~1.4 pts (1 appearance point plus an unscaled clean sheet).
+  const ms = !!opts.minutesScaling;
+  const appearFactor = ms ? clamp(avgMinsPerGame / 45, 0, 1) : 1;
+  const csFactor = ms ? startFactor : 1;
+
+  const csComponent = csProb * CS_PTS[pos] * csFactor;
+  const concededPenalty = pos === 1 || pos === 2 ? -(expConceded / 2) * csFactor : 0;
+
+  const appearancePts = (startFactor >= 0.8 ? 2 : 1 + startFactor) * appearFactor;
 
   const blendFactor = clamp(pos >= 3 ? attackAdj : csProb / 0.3, 0.5, 1.5);
   const bonusPerGame = num(el.bonusPerGame);
@@ -253,9 +277,9 @@ function clamp(v, min, max) {
 const PRIOR_MINUTES_WEIGHT = 300;
 
 /** Blends a current-season per-90 rate toward a prior, weighted down as current-season minutes accumulate. */
-function shrink(currentRate, currentMinutes, priorRate) {
+function shrink(currentRate, currentMinutes, priorRate, priorWeight = PRIOR_MINUTES_WEIGHT) {
   if (priorRate == null) return currentRate;
-  const w = PRIOR_MINUTES_WEIGHT / (PRIOR_MINUTES_WEIGHT + Math.max(0, currentMinutes));
+  const w = priorWeight / (priorWeight + Math.max(0, currentMinutes));
   return currentRate * (1 - w) + priorRate * w;
 }
 
@@ -274,7 +298,10 @@ export function projectPlayer(
   leagueAvg,
   horizon = 6,
   lastSeasonTeamStrengthByCode = {},
-  lastSeasonPlayerRatesByCode = {}
+  lastSeasonPlayerRatesByCode = {},
+  // Optional tuning overrides, used by scripts/backtest.mjs. The app never
+  // passes this, so defaults are the production behavior.
+  opts = {}
 ) {
   const availability = computeAvailability(el);
   const minutesTotal = num(el.minutes);
@@ -290,9 +317,10 @@ export function projectPlayer(
   // stable cross-season `code`), so early-season projections aren't
   // whipsawed by one big or blank game.
   const priorRates = lastSeasonPlayerRatesByCode[el.code];
-  const shrunkXG90 = shrink(num(el.expected_goals_per_90), minutesTotal, priorRates?.xG90);
-  const shrunkXA90 = shrink(num(el.expected_assists_per_90), minutesTotal, priorRates?.xA90);
-  const shrunkDC90 = shrink(num(el.defensive_contribution_per_90), minutesTotal, priorRates?.dc90);
+  const priorWeight = opts.priorMinutesWeight ?? PRIOR_MINUTES_WEIGHT;
+  const shrunkXG90 = shrink(num(el.expected_goals_per_90), minutesTotal, priorRates?.xG90, priorWeight);
+  const shrunkXA90 = shrink(num(el.expected_assists_per_90), minutesTotal, priorRates?.xA90, priorWeight);
+  const shrunkDC90 = shrink(num(el.defensive_contribution_per_90), minutesTotal, priorRates?.dc90, priorWeight);
 
   el = {
     ...el,
@@ -316,7 +344,7 @@ export function projectPlayer(
     const fixturesThisEvent = teamFixtures[eventId] || [];
     let eventPts = 0;
     fixturesThisEvent.forEach((fx, idx) => {
-      const proj = projectFixture(el, fx, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode);
+      const proj = projectFixture(el, fx, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode, opts);
       const discount = idx === 0 ? 1 : 0.85; // slight rotation-risk discount on 2nd+ fixture in a double
       eventPts += proj.pts * discount;
       bestSingleFixturePts = Math.max(bestSingleFixturePts, proj.pts);
@@ -330,18 +358,25 @@ export function projectPlayer(
   }
 
   return {
-    score: safeNum(Math.round(nextEventPts * 100) / 100),
-    horizonScore: safeNum(Math.round(horizonScore * 100) / 100),
+    score: safeNum(Math.round(nextEventPts * 100) / 100, el, 'score'),
+    horizonScore: safeNum(Math.round(horizonScore * 100) / 100, el, 'horizonScore'),
     isDoubleNext: nextFixtures.length >= 2,
     isBlankNext: nextFixtures.length === 0,
     availability,
     hasFlag: el.status !== 'a',
     statusLabel: statusLabel(el),
-    perEvent: perEvent.map((e) => ({ ...e, pts: safeNum(e.pts) })),
+    perEvent: perEvent.map((e) => ({ ...e, pts: safeNum(e.pts, el, `perEvent[${e.eventId}]`) })),
   };
 }
 
-/** Final safety net: never let a NaN/Infinity escape into the UI, whatever upstream data looks like. */
-function safeNum(v) {
-  return Number.isFinite(v) ? v : 0;
+/**
+ * Final safety net: never let a NaN/Infinity escape into the UI. A
+ * non-finite value means an upstream input is bad (this is how the
+ * zero-strength bug stayed hidden), so warn loudly instead of silently
+ * turning it into a plausible-looking 0.
+ */
+function safeNum(v, el, field) {
+  if (Number.isFinite(v)) return v;
+  console.warn(`safeNum: non-finite ${field} (${v}) for element ${el?.id} ${el?.web_name ?? ''}; using 0`);
+  return 0;
 }
