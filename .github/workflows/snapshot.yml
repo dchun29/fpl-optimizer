@@ -41,6 +41,9 @@ jobs:
             cd -
           fi
           cp -r "$RUNNER_TEMP/out/." "$RUNNER_TEMP/snap/"
+          # Vercel reads vercel.json from the commit it is deploying, so the
+          # branch needs its own copy of the "don't deploy snapshots" setting.
+          cp vercel.json "$RUNNER_TEMP/snap/vercel.json"
           cd "$RUNNER_TEMP/snap"
           git add -A
           if git diff --cached --quiet; then
