@@ -4,6 +4,7 @@ import {
   buildFixturesByTeamEvent,
   buildGamesPlayedByTeam,
   horizonWeightSum,
+  buildTeamRatings,
 } from './projections.js';
 import { deriveSetPieceRoles, computeRecentForm, computeOutlierFlag } from './formSignals.js';
 
@@ -15,7 +16,9 @@ export const POS_LABEL = { 1: 'GKP', 2: 'DEF', 3: 'MID', 4: 'FWD' };
 // 0 = pick purely on next week's score; 1 = pick purely on the 6-week
 // average, ignoring next week's fixture entirely. Transfer suggestions are
 // unaffected by this — they already run on the full horizon.
-const LINEUP_STABILITY_WEIGHT = 0.3;
+// Backtest GW6-10 (scripts/research.mjs): 0.15 picks a slightly better top
+// 20 than 0.3 (4.57 vs 4.43 actual pts) with no loss in rank correlation.
+const LINEUP_STABILITY_WEIGHT = 0.15;
 
 const VALID_FORMATIONS = (() => {
   const out = [];
@@ -49,11 +52,16 @@ export function buildProjectionContext(
   lastSeasonPlayerRatesByCode = {},
   gameLogsByElement = {}
 ) {
+  const gamesPlayedByTeam = buildGamesPlayedByTeam(fixtures);
+  const leagueAvg = buildLeagueAverages(bootstrap.teams);
   return {
     fixturesByTeamEvent: buildFixturesByTeamEvent(fixtures),
-    gamesPlayedByTeam: buildGamesPlayedByTeam(fixtures),
+    gamesPlayedByTeam,
     teamsById: Object.fromEntries(bootstrap.teams.map((t) => [t.id, t])),
-    leagueAvg: buildLeagueAverages(bootstrap.teams),
+    leagueAvg,
+    // This season's xG for/against per team (see buildTeamRatings). Drives
+    // fixture difficulty, clean sheets and GK saves.
+    teamRatings: buildTeamRatings(bootstrap.teams, bootstrap.elements, gamesPlayedByTeam, lastSeasonTeamStrengthByCode, leagueAvg),
     fromEventId,
     horizon,
     lastSeasonTeamStrengthByCode,
@@ -87,7 +95,8 @@ function scoreElement(el, ctx) {
     ctx.leagueAvg,
     ctx.horizon,
     ctx.lastSeasonTeamStrengthByCode,
-    ctx.lastSeasonPlayerRatesByCode
+    ctx.lastSeasonPlayerRatesByCode,
+    { teamRatings: ctx.teamRatings }
   );
 }
 

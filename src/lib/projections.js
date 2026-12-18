@@ -186,6 +186,99 @@ function warnStrengthFallback(team, kind, venue, level) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Poisson helpers. Clean sheets, the goals-conceded penalty (-1 per 2),
+// goalkeeper saves (+1 per 3) and defensive contributions (2 pts at a
+// threshold) are all step functions of a count, so their expectation is not
+// the linear rate/2 or rate/3 the old model used. Backtest GW6-10: linear
+// conceded/2 overstated the DEF penalty 0.58 vs 0.32 actual, and the DC
+// logistic put MID threshold hits at 26% vs 14% actual; Poisson tails match
+// the observed hit rate in every rate bucket.
+// ---------------------------------------------------------------------------
+function poissonPmf(k, lambda) {
+  let p = Math.exp(-lambda);
+  for (let i = 1; i <= k; i++) p *= lambda / i;
+  return p;
+}
+
+/** P(X >= k) for X ~ Poisson(lambda). */
+export function poissonTail(k, lambda) {
+  if (lambda <= 0) return k <= 0 ? 1 : 0;
+  let cdf = 0;
+  for (let i = 0; i < k; i++) cdf += poissonPmf(i, lambda);
+  return Math.max(0, 1 - cdf);
+}
+
+/** E[floor(X / step)] for X ~ Poisson(lambda) = sum over j>=1 of P(X >= j*step). */
+export function expectedFloorDiv(lambda, step) {
+  let e = 0;
+  for (let j = 1; j <= 15; j++) {
+    const t = poissonTail(j * step, lambda);
+    e += t;
+    if (t < 1e-6) break;
+  }
+  return e;
+}
+
+// Home teams generate ~7% more xG than average, away teams ~7% less
+// (2026/27 GW1-10: 1.58 home vs 1.36 away per match).
+const VENUE_FACTOR = { home: 1.07, away: 0.93 };
+// Games of last-season prior that a team's current-season xG rate is
+// shrunk toward; by ~10 games this season's own numbers dominate.
+const TEAM_PRIOR_GAMES = 5;
+// GK saves per 90 prior (league average for regular keepers).
+const GK_SAVES_PRIOR = 2.6;
+// P(60+ minutes | started), measured on 2026/27 GW1-10.
+const P60_GIVEN_START = 0.936;
+
+/**
+ * Per-team attack and defence multipliers from this season's expected
+ * goals, relative to the league average (1.0 = average):
+ *   att: team xG per game / league xG per team-game  (higher = scores more)
+ *   def: team xG conceded per game / league average  (higher = concedes more)
+ * xG for is the sum of the squad's expected_goals; xG against is the sum of
+ * its goalkeepers' expected_goals_conceded (keepers are on the pitch for
+ * essentially every minute). Shrunk toward last season's FPL ratings (or the
+ * overall 1-5 rating for promoted teams) by TEAM_PRIOR_GAMES games, so a
+ * handful of matches can't swing a team's rating wildly.
+ *
+ * This replaces last season's static ratings plus FPL's FDR as the fixture
+ * signal: FPL's strength_attack/defence fields are 0 all season (see
+ * teamStrength), so before this the model never saw a single current-season
+ * result when judging a fixture.
+ */
+export function buildTeamRatings(teams, elements, gamesPlayedByTeam, lastSeasonTeamStrengthByCode = {}, leagueAvg) {
+  const xgf = {}, xga = {};
+  for (const el of elements) {
+    xgf[el.team] = (xgf[el.team] || 0) + num(el.expected_goals);
+    if (el.element_type === 1) xga[el.team] = (xga[el.team] || 0) + num(el.expected_goals_conceded);
+  }
+  let totF = 0, totA = 0, totG = 0;
+  for (const t of teams) {
+    totF += xgf[t.id] || 0;
+    totA += xga[t.id] || 0;
+    totG += gamesPlayedByTeam[t.id] || 0;
+  }
+  const avgF = totG > 0 ? totF / totG : 1.45;
+  const avgA = totG > 0 ? totA / totG : 1.45;
+  const out = { _leagueXgPerTeamGame: avgF };
+  for (const t of teams) {
+    const games = gamesPlayedByTeam[t.id] || 0;
+    const last = lastSeasonTeamStrengthByCode[t.code];
+    const avgStr = (o, kind) => (teamStrength(t, kind, 'home', o, leagueAvg?.[kind]) + teamStrength(t, kind, 'away', o, leagueAvg?.[kind])) / 2;
+    const priorAtt = clamp(avgStr(last, 'attack') / (leagueAvg?.attack || 1100), 0.6, 1.6);
+    const priorDef = clamp((leagueAvg?.defence || 1100) / avgStr(last, 'defence'), 0.6, 1.6);
+    const curAtt = games > 0 ? (xgf[t.id] || 0) / games / avgF : priorAtt;
+    const curDef = games > 0 ? (xga[t.id] || 0) / games / avgA : priorDef;
+    const w = games / (games + TEAM_PRIOR_GAMES);
+    out[t.id] = {
+      att: clamp(curAtt * w + priorAtt * (1 - w), 0.4, 2.2),
+      def: clamp(curDef * w + priorDef * (1 - w), 0.4, 2.2),
+    };
+  }
+  return out;
+}
+
 /** Projects one player's points for a single fixture. */
 function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode = {}, opts = {}) {
   const pos = el.element_type;
@@ -212,10 +305,25 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   // Blend in FPL's own FDR alongside the strength-ratio estimate above —
   // see fdrToAttackFactor/fdrToDefenseFactor for why this matters early in
   // a season when strength_* is still flat for every team.
-  const attackAdj = clamp((strengthAttackAdj + fdrToAttackFactor(fixture.difficulty)) / 2, 0.6, 1.5);
+  let attackAdj = clamp((strengthAttackAdj + fdrToAttackFactor(fixture.difficulty)) / 2, 0.6, 1.5);
   const csDifficulty = clamp((strengthCsDifficulty + fdrToDefenseFactor(fixture.difficulty)) / 2, 0.5, 2.4);
-  const csProb = clamp(0.3 / csDifficulty, 0.03, 0.65);
-  const expConceded = clamp(1.35 * csDifficulty, 0.3, 3.2);
+  let csProb = clamp(0.3 / csDifficulty, 0.03, 0.65);
+  let expConceded = clamp(1.35 * csDifficulty, 0.3, 3.2);
+  // Opponent attacking threat relative to average, for GK saves.
+  let oppAttackMult = clamp(csDifficulty, 0.5, 2);
+
+  // Current-season xG ratings (buildTeamRatings) replace the static
+  // last-season strength + FDR blend when the caller supplies them.
+  const tr = opts.teamRatings;
+  if (tr && tr[ownTeam.id] && tr[oppTeam.id]) {
+    const own = tr[ownTeam.id], opp = tr[oppTeam.id];
+    const ownV = VENUE_FACTOR[ownVenue], oppV = VENUE_FACTOR[oppVenue];
+    attackAdj = clamp(opp.def * ownV, 0.5, 1.8);
+    oppAttackMult = clamp(opp.att * oppV, 0.4, 2.2);
+    expConceded = clamp((tr._leagueXgPerTeamGame || 1.45) * opp.att * own.def * oppV, 0.2, 4);
+    csProb = Math.exp(-expConceded);
+  }
+  const poissonDefence = opts.poissonDefence !== false;
 
   const minsFactor = clamp(avgMinsPerGame / 90, 0, 1.05);
   const xG90 = num(el.expected_goals_per_90);
@@ -235,10 +343,32 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   const appearFactor = ms ? clamp(avgMinsPerGame / 45, 0, 1) : 1;
   const csFactor = ms ? startFactor : 1;
 
-  const csComponent = csProb * CS_PTS[pos] * csFactor;
-  const concededPenalty = pos === 1 || pos === 2 ? -(expConceded / 2) * csFactor : 0;
+  // Appearance points: 1 for playing, +1 for 60+. With the minutes model's
+  // P(start)/P(sub) (el.pStart/el.pSub), use those probabilities directly;
+  // the old step function gave a 70%-likely starter the full 2 points.
+  // Clean-sheet and conceded points also need 60+ minutes, so they scale by
+  // P(60+) instead of avg minutes / 75.
+  const hasP = opts.appearanceFromProbabilities !== false && Number.isFinite(el.pStart) && Number.isFinite(el.pSub);
+  const pPlay = hasP ? el.pStart + (1 - el.pStart) * el.pSub : null;
+  const p60 = hasP ? el.pStart * P60_GIVEN_START : null;
+  const csScale = hasP ? p60 : csFactor;
 
-  const appearancePts = (startFactor >= 0.8 ? 2 : 1 + startFactor) * appearFactor;
+  const csComponent = csProb * CS_PTS[pos] * csScale;
+  const concededPenalty =
+    pos === 1 || pos === 2
+      ? -(poissonDefence ? expectedFloorDiv(expConceded, 2) : expConceded / 2) * csScale
+      : 0;
+
+  const appearancePts = hasP ? pPlay + p60 : (startFactor >= 0.8 ? 2 : 1 + startFactor) * appearFactor;
+
+  // Goalkeeper saves: 1 pt per 3 saves. Rate scales with the opponent's
+  // attack. Previously missing entirely (GKs averaged 0.53 save pts/game).
+  let savePts = 0;
+  if (pos === 1 && opts.gkSaves !== false) {
+    const saves90 = num(el.saves_per_90, GK_SAVES_PRIOR);
+    const lambda = saves90 * oppAttackMult * clamp(avgMinsPerGame / 90, 0, 1);
+    savePts = expectedFloorDiv(lambda, 3);
+  }
 
   const blendFactor = clamp(pos >= 3 ? attackAdj : csProb / 0.3, 0.5, 1.5);
   const bonusPerGame = num(el.bonusPerGame);
@@ -255,15 +385,32 @@ function projectFixture(el, fixture, teamsById, leagueAvg, avgMinsPerGame, lastS
   // part-game appearance rarely racks up a full match's worth of actions.
   const dcThreshold = DC_THRESHOLD[pos];
   const dc90 = num(el.defensive_contribution_per_90);
-  const dcProb = dcThreshold ? 1 / (1 + Math.exp(-(dc90 - dcThreshold) / (dcThreshold * 0.35))) : 0;
-  const defContribComponent = DC_PTS * dcProb * minsFactor;
+  // Poisson version (default): the match count is ~Poisson with mean dc90
+  // scaled by expected minutes. Fits observed hit rates by rate bucket.
+  let defContribComponent;
+  if (opts.poissonDC !== false) {
+    // Conditional on starting (a sub rarely reaches the threshold), so scale
+    // the probability by P(start) rather than shrinking the per-match rate.
+    const pStartish = hasP ? el.pStart : clamp(avgMinsPerGame / 80, 0, 1);
+    defContribComponent = dcThreshold ? DC_PTS * poissonTail(dcThreshold, dc90) * pStartish : 0;
+  } else {
+    const dcProb = dcThreshold ? 1 / (1 + Math.exp(-(dc90 - dcThreshold) / (dcThreshold * 0.35))) : 0;
+    defContribComponent = DC_PTS * dcProb * minsFactor;
+  }
+
+  // Yellow cards (-1) average 0.15 per 60+ minute appearance for outfield
+  // players (2026/27 GW1-10); a flat cost keeps the level honest.
+  const cardPenalty = opts.cardPenalty !== false && pos !== 1 ? -0.15 * (hasP ? pPlay : appearFactor) : 0;
 
   const pts = Math.max(
     0,
-    appearancePts + attackPts + csComponent + concededPenalty + bonusComponent + defContribComponent
+    appearancePts + attackPts + csComponent + concededPenalty + bonusComponent + defContribComponent + savePts + cardPenalty
   );
-  return { pts, csProb, attackPts, csComponent, bonusComponent, appearancePts, defContribComponent };
+  return { pts, csProb, attackPts, csComponent, concededPenalty, bonusComponent, appearancePts, defContribComponent, savePts };
 }
+
+// Breakdown keys projectFixture returns; the backtest reads them via opts.components.
+const COMPONENT_KEYS = ['appearancePts', 'attackPts', 'csComponent', 'concededPenalty', 'bonusComponent', 'defContribComponent', 'savePts'];
 
 function clamp(v, min, max) {
   return Math.min(max, Math.max(min, v));
@@ -343,8 +490,11 @@ export function projectPlayer(
   const shrunkXA90 = shrink(num(el.expected_assists_per_90), minutesTotal, priorRates?.xA90, priorWeight);
   const shrunkDC90 = shrink(num(el.defensive_contribution_per_90), minutesTotal, priorRates?.dc90, priorWeight);
 
+  const savesTotal = num(el.saves, NaN);
+  const saves90 = Number.isFinite(savesTotal) && minutesTotal > 0 ? (savesTotal / minutesTotal) * 90 : num(el.saves_per_90, GK_SAVES_PRIOR);
   el = {
     ...el,
+    saves_per_90: el.element_type === 1 ? shrink(saves90, minutesTotal, GK_SAVES_PRIOR, priorWeight * 2) : 0,
     bonusPerGame: gamesPlayed > 0 ? bonusTotal / gamesPlayed : 0,
     expected_goals_per_90: shrunkXG90,
     expected_assists_per_90: shrunkXA90,
@@ -368,6 +518,9 @@ export function projectPlayer(
       const proj = projectFixture(el, fx, teamsById, leagueAvg, avgMinsPerGame, lastSeasonTeamStrengthByCode, opts);
       const discount = idx === 0 ? 1 : 0.85; // slight rotation-risk discount on 2nd+ fixture in a double
       eventPts += proj.pts * discount;
+      if (i === 0 && opts.components) {
+        for (const k of COMPONENT_KEYS) opts.components[k] = (opts.components[k] ?? 0) + (proj[k] ?? 0) * discount * availability;
+      }
       bestSingleFixturePts = Math.max(bestSingleFixturePts, proj.pts);
     });
     perEvent.push({ eventId, pts: eventPts * availability, fixtureCount: fixturesThisEvent.length });
